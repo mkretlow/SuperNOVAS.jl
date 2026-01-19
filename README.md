@@ -1,9 +1,11 @@
 # SuperNOVAS.jl
 
-[![Build Status](https://github.com/mkretlow/SuperNOVAS.jl/workflows/CI/badge.svg)](https://github.com/mkretlow/SuperNOVAS.jl/actions)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-
 A Julia wrapper for the [SuperNOVAS](https://github.com/Smithsonian/SuperNOVAS) C library - a high-precision astrometry library for calculating positions of celestial objects.
+
+## Disclaimer
+
+This package is in an early, preliminary stage of development.
+The API and internal implementation may change without notice.
 
 ## Overview
 
@@ -271,9 +273,7 @@ Contributions are welcome! Please:
 
 ## License
 
-This wrapper is released under the same license as SuperNOVAS (Unlicense).
-
-SuperNOVAS itself is in the public domain and can be used without restrictions.
+This wrapper is released under the MIT license. SuperNOVAS itself is unlicensed (public domain).
 
 ## Acknowledgments
 
@@ -290,6 +290,7 @@ SuperNOVAS itself is in the public domain and can be used without restrictions.
 ## Support
 
 For issues with:
+
 - This Julia wrapper: Open an issue on GitHub
 - SuperNOVAS library itself: See [SuperNOVAS issues](https://github.com/Smithsonian/SuperNOVAS/issues)
 - General astrometry questions: Consult the NOVAS documentation
