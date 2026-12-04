@@ -2,65 +2,43 @@ module SuperNOVAS
 
 using Libdl
 
-# Library path - store as string for use in ccall
+# Retain the handles for the lifetime of the Julia process.
 const libsupernovas = Ref{String}()
+const native_library = Ref{Ptr{Cvoid}}(C_NULL)
+const provider_lock = ReentrantLock()
 
-# Try to set up a basic ephemeris provider on initialization
-function setup_default_ephemeris()
-    # Try to use the built-in solsys3 functions if available
-    # solsys3 provides Earth and Sun positions via analytical approximations
-    try
-        # Check if earth_sun_calc is available (from solsys3.c)
-        ptr = Libdl.dlsym(Libdl.dlopen(libsupernovas[]), :earth_sun_calc)
-        if ptr != C_NULL
-            # Try to set it as the default
-            # Note: This may not work if SuperNOVAS was built without proper defaults
-            @info "Found earth_sun_calc - basic ephemeris available"
-        end
-    catch e
-        @warn "Could not set up default ephemeris provider. " *
-              "Star position functions requiring ephemeris will fail. " *
-              "Please configure an ephemeris provider (CALCEPH or CSPICE) for full functionality."
+function __init__()
+    override = get(ENV, "SUPERNOVAS_LIBRARY", "")
+    candidates = isempty(override) ? [
+        "libsupernovas", "supernovas",
+        joinpath("/usr/local/lib", "libsupernovas"),
+        joinpath("/usr/lib", "libsupernovas"),
+        joinpath(homedir(), ".local", "lib", "libsupernovas"),
+    ] : [override]
+    for path in candidates
+        handle = Libdl.dlopen_e(path)
+        handle == C_NULL && continue
+        native_library[] = handle
+        libsupernovas[] = Libdl.dlpath(handle)
+        return
     end
+    error("Could not load SuperNOVAS. Set SUPERNOVAS_LIBRARY to the shared library path. Tried: " *
+          join(candidates, ", "))
 end
 
-# Initialize library
-function __init__()
-    # Try to find the library in standard locations
-    lib_names = ["libsupernovas", "supernovas"]
-    lib_paths = [
-        "",  # System paths
-        "/usr/lib",
-        "/usr/local/lib",
-        joinpath(homedir(), ".local", "lib")
-    ]
-    
-    found = false
-    for name in lib_names
-        for path in lib_paths
-            libpath = isempty(path) ? name : joinpath(path, name)
-            try
-                # Test if we can open it
-                handle = Libdl.dlopen(libpath)
-                Libdl.dlclose(handle)
-                # Store the working path
-                libsupernovas[] = libpath
-                @info "SuperNOVAS library loaded from: $libpath"
-                found = true
-                break
-            catch
-                continue
-            end
-        end
-        found && break
-    end
-    
-    if !found
-        error("Could not find SuperNOVAS library. Please ensure libsupernovas is installed.")
-    end
-    
-    # Try to set up ephemeris
-    setup_default_ephemeris()
+native_symbol(name::Symbol) = Libdl.dlsym(native_library[], name)
+
+struct NovasError <: Exception
+    operation::Symbol
+    status::Int
+end
+
+Base.showerror(io::IO, err::NovasError) =
+    print(io, err.operation, " failed (SuperNOVAS status ", err.status, ")")
+
+function check_status(operation, status)
+    iszero(status) || throw(NovasError(operation, status))
+    return nothing
 end
 
 # Constants from novas.h
@@ -69,8 +47,8 @@ const NOVAS_AU = 1.495978707e11  # meters
 
 # Enums
 @enum NovasAccuracy::Int32 begin
-    NOVAS_REDUCED_ACCURACY = 0
-    NOVAS_FULL_ACCURACY = 1
+    NOVAS_FULL_ACCURACY = 0
+    NOVAS_REDUCED_ACCURACY = 1
 end
 
 @enum NovasEquator::Int32 begin
@@ -80,12 +58,12 @@ end
 end
 
 @enum NovasReferenceSystem::Int32 begin
-    NOVAS_ICRS = 0
-    NOVAS_GCRS = 1
+    NOVAS_GCRS = 0
+    NOVAS_TOD = 1
     NOVAS_CIRS = 2
-    NOVAS_J2000 = 3
-    NOVAS_MOD = 4
-    NOVAS_TOD = 5
+    NOVAS_ICRS = 3
+    NOVAS_J2000 = 4
+    NOVAS_MOD = 5
     NOVAS_TIRS = 6
     NOVAS_ITRS = 7
 end
@@ -116,8 +94,8 @@ end
 
 # Structures
 mutable struct CatEntry
-    starname::NTuple{51, UInt8}
-    catalog::NTuple{4, UInt8}
+    starname::NTuple{50, UInt8}
+    catalog::NTuple{6, UInt8}
     starnumber::Int64
     ra::Float64
     dec::Float64
@@ -126,7 +104,7 @@ mutable struct CatEntry
     parallax::Float64
     radialvelocity::Float64
     
-    CatEntry() = new(ntuple(_ -> 0x00, 51), ntuple(_ -> 0x00, 4), 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    CatEntry() = new(ntuple(_ -> 0x00, 50), ntuple(_ -> 0x00, 6), 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 end
 
 mutable struct OnSurface
@@ -137,7 +115,9 @@ mutable struct OnSurface
     pressure::Float64
     humidity::Float64
     
-    OnSurface() = new(0.0, 0.0, 0.0, 10.0, 1010.0, 0.0)
+    OnSurface(latitude::Real=0.0, longitude::Real=0.0, height::Real=0.0,
+              temperature::Real=10.0, pressure::Real=1010.0, humidity::Real=0.0) =
+        new(latitude, longitude, height, temperature, pressure, humidity)
 end
 
 mutable struct Observer
@@ -152,11 +132,11 @@ end
 
 mutable struct Object
     type::Int32
-    number::Int32
-    name::NTuple{51, UInt8}
+    number::Int64
+    name::NTuple{50, UInt8}
     star::CatEntry
     
-    Object() = new(0, 0, ntuple(_ -> 0x00, 51), CatEntry())
+    Object() = new(0, 0, ntuple(_ -> 0x00, 50), CatEntry())
 end
 
 mutable struct SkyPos
@@ -170,24 +150,14 @@ mutable struct SkyPos
 end
 
 # Helper functions
-function make_cat_entry(starname::String, catalog::String, starnumber::Int, 
-                        ra::Float64, dec::Float64, promora::Float64, promodec::Float64,
-                        parallax::Float64, radialvelocity::Float64)
+function make_cat_entry(starname::AbstractString, catalog::AbstractString, starnumber::Integer,
+                        ra::Real, dec::Real, promora::Real, promodec::Real,
+                        parallax::Real, radialvelocity::Real)
     star = CatEntry()
     
-    # Convert strings to byte arrays
-    name_bytes = Vector{UInt8}(starname)
-    cat_bytes = Vector{UInt8}(catalog)
-    
-    # Copy to fixed-size arrays
-    for i in 1:min(length(name_bytes), 50)
-        star.starname = ntuple(j -> j == i ? name_bytes[i] : star.starname[j], 51)
-    end
-    
-    for i in 1:min(length(cat_bytes), 3)
-        star.catalog = ntuple(j -> j == i ? cat_bytes[i] : star.catalog[j], 4)
-    end
-    
+    star.starname = c_string_bytes(codeunits(starname), Val(50))
+    star.catalog = c_string_bytes(codeunits(catalog), Val(6))
+
     star.starnumber = starnumber
     star.ra = ra
     star.dec = dec
@@ -199,11 +169,14 @@ function make_cat_entry(starname::String, catalog::String, starnumber::Int,
     return star
 end
 
-function make_cat_object(star::CatEntry)
+"""Create a J2000 ICRS catalog object from coordinates at a TT Julian epoch (e.g. 2016.0)."""
+function make_cat_object(star::CatEntry; epoch::Real=2000.0)
+    catalog_star = epoch == 2000.0 ? star : propagate_catalog(star, epoch, 2000.0)
     obj = Object()
     obj.type = Int32(NOVAS_CATALOG_OBJECT)
-    obj.number = 0
-    obj.star = star
+    obj.number = star.starnumber
+    obj.name = star.starname
+    obj.star = catalog_star
     return obj
 end
 
@@ -214,162 +187,271 @@ function make_planet(planet_num::NovasPlanet)
     return obj
 end
 
-function make_observer_on_surface(latitude::Float64, longitude::Float64, height::Float64,
-                                  temperature::Float64 = 10.0, pressure::Float64 = 1010.0)
+function make_observer_on_surface(latitude::Real, longitude::Real, height::Real,
+                                  temperature::Real=10.0, pressure::Real=1010.0; humidity::Real=0.0)
+    return make_observer_at_site(OnSurface(latitude, longitude, height, temperature, pressure, humidity))
+end
+
+"""Return an observer at Earth's geocenter."""
+make_observer_at_geocenter() = Observer()
+
+"""Return a stationary surface observer with a copy of the supplied site and weather."""
+function make_observer_at_site(site::OnSurface)
     obs = Observer()
-    obs.where = 1  # On surface
-    obs.on_surf.latitude = latitude
-    obs.on_surf.longitude = longitude
-    obs.on_surf.height = height
-    obs.on_surf.temperature = temperature
-    obs.on_surf.pressure = pressure
+    obs.where = 1  # NOVAS_OBSERVER_ON_EARTH
+    obs.on_surf = OnSurface(site.latitude, site.longitude, site.height, site.temperature,
+                            site.pressure, site.humidity)
     return obs
 end
 
-# Error code descriptions
-const NOVAS_ERRORS = Dict{Int32, String}(
-    1 => "Invalid value for 'accuracy'",
-    2 => "Invalid value for 'coord_sys'",
-    3 => "Invalid value for object type",
-    4 => "Invalid value for 'equinox'",
-    5 => "Invalid value for 'direction'",
-    10 => "Unable to allocate memory",
-    11 => "Invalid date",
-    12 => "Invalid time",
-    20 => "NULL pointer argument",
-    21 => "Invalid input argument",
-    30 => "CIO data file not found",
-    31 => "CIO data file read error",
-    40 => "Ephemeris file not found",
-    41 => "Ephemeris file read error",
-    42 => "Ephemeris data not available for requested time",
-    43 => "Invalid or unsupported planet number"
-)
-
-function novas_error_string(code::Int32)
-    if haskey(NOVAS_ERRORS, code)
-        return "$(NOVAS_ERRORS[code]) (error code: $code)"
-    else
-        return "Unknown error (error code: $code)"
-    end
+"""Return an Earth-orbit observer using geocentric true-of-date position (km) and velocity (km/s)."""
+function make_observer_in_space(position::Tuple{Real, Real, Real}, velocity::Tuple{Real, Real, Real})
+    obs = Observer()
+    obs.where = 2  # NOVAS_OBSERVER_IN_EARTH_ORBIT
+    obs.sc_pos = position
+    obs.sc_vel = velocity
+    return obs
 end
 
-# Core functions wrapping SuperNOVAS C library
-function app_star(jd_tt::Float64, star::CatEntry, accuracy::NovasAccuracy)
-    ra = Ref{Float64}()
-    dec = Ref{Float64}()
-    
-    result = ccall((:app_star, libsupernovas[]), Int32,
-                   (Float64, Ref{CatEntry}, Int32, Ref{Float64}, Ref{Float64}),
-                   jd_tt, Ref(star), Int32(accuracy), ra, dec)
-    
-    if result != 0
-        error("app_star failed: $(novas_error_string(result))")
-    end
-    
-    return (ra = ra[], dec = dec[])
+"""Return a moving surface observer using true-of-date velocity (km/s) relative to the surface."""
+function make_airborne_observer(site::OnSurface, velocity::Tuple{Real, Real, Real})
+    obs = make_observer_at_site(site)
+    obs.where = 3  # NOVAS_AIRBORNE_OBSERVER
+    obs.sc_vel = velocity
+    return obs
 end
 
-function topo_star(jd_tt::Float64, ut1_to_tt::Float64, star::CatEntry, 
-                   position::Observer, accuracy::NovasAccuracy)
-    ra = Ref{Float64}()
-    dec = Ref{Float64}()
-    
-    result = ccall((:topo_star, libsupernovas[]), Int32,
-                   (Float64, Float64, Ref{CatEntry}, Ref{Observer}, Int32, 
-                    Ref{Float64}, Ref{Float64}),
-                   jd_tt, ut1_to_tt, Ref(star), Ref(position), Int32(accuracy), ra, dec)
-    
-    if result != 0
-        error("topo_star failed with error code: $result")
-    end
-    
-    return (ra = ra[], dec = dec[])
+"""Return an observer with barycentric ICRS position (AU) and velocity (AU/day)."""
+function make_solar_system_observer(position::Tuple{Real, Real, Real}, velocity::Tuple{Real, Real, Real})
+    obs = make_observer_in_space(position, velocity)
+    obs.where = 4  # NOVAS_SOLAR_SYSTEM_OBSERVER
+    return obs
 end
 
-function topo_planet(jd_tt::Float64, planet::Object, earth::Object,
-                    ut1_to_tt::Float64, position::Observer, accuracy::NovasAccuracy)
-    ra = Ref{Float64}()
-    dec = Ref{Float64}()
-    dis = Ref{Float64}()
-    
-    result = ccall((:topo_planet, libsupernovas[]), Int32,
-                   (Float64, Ref{Object}, Ref{Object}, Float64, Ref{Observer}, Int32,
-                    Ref{Float64}, Ref{Float64}, Ref{Float64}),
-                   jd_tt, Ref(planet), Ref(earth), ut1_to_tt, Ref(position), 
-                   Int32(accuracy), ra, dec, dis)
-    
-    if result != 0
-        error("topo_planet failed with error code: $result")
-    end
-    
-    return (ra = ra[], dec = dec[], distance = dis[])
+# Native layouts from SuperNOVAS 1.5.0. Public mutable records are copied
+# before crossing the C boundary so nested fields are stored inline.
+struct CCatEntry
+    starname::NTuple{50, UInt8}
+    catalog::NTuple{6, UInt8}
+    starnumber::Clong
+    ra::Cdouble
+    dec::Cdouble
+    promora::Cdouble
+    promodec::Cdouble
+    parallax::Cdouble
+    radialvelocity::Cdouble
 end
 
-function equ2hor(jd_ut1::Float64, ut1_to_tt::Float64, accuracy::NovasAccuracy,
-                x_pole::Float64, y_pole::Float64, location::OnSurface,
-                ra::Float64, dec::Float64, ref_option::Int32)
-    zd = Ref{Float64}()
-    az = Ref{Float64}()
-    rar = Ref{Float64}()
-    decr = Ref{Float64}()
-    
-    result = ccall((:equ2hor, libsupernovas[]), Int32,
-                   (Float64, Float64, Int32, Float64, Float64, Ref{OnSurface},
-                    Float64, Float64, Int32, Ref{Float64}, Ref{Float64},
-                    Ref{Float64}, Ref{Float64}),
-                   jd_ut1, ut1_to_tt, Int32(accuracy), x_pole, y_pole, Ref(location),
+struct COnSurface
+    latitude::Cdouble
+    longitude::Cdouble
+    height::Cdouble
+    temperature::Cdouble
+    pressure::Cdouble
+    humidity::Cdouble
+end
+
+struct CObserver
+    where::Cint
+    on_surf::COnSurface
+    sc_pos::NTuple{3, Cdouble}
+    sc_vel::NTuple{3, Cdouble}
+end
+
+struct COrbitalSystem
+    center::Cint
+    plane::Cint
+    system::Cint
+    obliquity::Cdouble
+    node::Cdouble
+end
+
+struct COrbital
+    system::COrbitalSystem
+    elements::NTuple{10, Cdouble}
+end
+
+struct CObject
+    type::Cint
+    number::Clong
+    name::NTuple{50, UInt8}
+    star::CCatEntry
+    orbit::COrbital
+end
+
+function c_string_bytes(bytes, ::Val{N}) where N
+    terminator = findfirst(iszero, bytes)
+    length_bytes = isnothing(terminator) ? length(bytes) : terminator - 1
+    return ntuple(i -> i <= min(length_bytes, N - 1) ? bytes[i] : 0x00, Val(N))
+end
+
+# The native catalog ID is a C long and may be narrower than a Gaia source ID.
+native_catalog_id(id) = typemin(Clong) <= id <= typemax(Clong) ? Clong(id) : zero(Clong)
+
+c_record(star::CatEntry) =
+    CCatEntry(c_string_bytes(star.starname, Val(50)), c_string_bytes(star.catalog, Val(6)),
+             native_catalog_id(star.starnumber), star.ra, star.dec, star.promora, star.promodec,
+             star.parallax, star.radialvelocity)
+
+c_record(site::OnSurface) =
+    COnSurface(site.latitude, site.longitude, site.height, site.temperature,
+               site.pressure, site.humidity)
+
+c_record(observer::Observer) =
+    CObserver(observer.where, c_record(observer.on_surf), observer.sc_pos, observer.sc_vel)
+
+function c_record(object::Object)
+    # The current public object API creates planets and catalog stars.
+    orbit = COrbital(COrbitalSystem(0, 0, 0, 0, 0), ntuple(_ -> 0.0, 10))
+    number = object.type == Int32(NOVAS_CATALOG_OBJECT) ? native_catalog_id(object.number) : Clong(object.number)
+    return CObject(object.type, number, c_string_bytes(object.name, Val(50)),
+                   c_record(object.star), orbit)
+end
+
+"""Advance an ICRS catalog entry between TT Julian epochs. Nonpositive parallax omits perspective effects."""
+function propagate_catalog(star::CatEntry, from_epoch::Real, to_epoch::Real)
+    isfinite(from_epoch) && isfinite(to_epoch) || throw(ArgumentError("catalog epochs must be finite"))
+    light_speed = 299792.458  # km/s
+    abs(star.radialvelocity) < light_speed || throw(ArgumentError("invalid catalog radial velocity"))
+    from_jd = NOVAS_JD_J2000 + (from_epoch - 2000.0) * 365.25
+    to_jd = NOVAS_JD_J2000 + (to_epoch - 2000.0) * 365.25
+    result = Ref{CCatEntry}()
+    native = c_record(star)
+    known_distance = star.parallax > 0
+    if !known_distance
+        # A nonpositive parallax triggers SuperNOVAS's artificial distance.
+        # Suppress the radial motion and keep the catalog radial velocity separately.
+        native = CCatEntry(native.starname, native.catalog, native.starnumber, native.ra, native.dec,
+                           native.promora, native.promodec, native.parallax, 0.0)
+    end
+    proper_motion_only = Cint(1)  # PROPER_MOTION leaves the ICRS axes fixed.
+    status = ccall(native_symbol(:transform_cat), Cshort,
+                   (Cint, Cdouble, Ref{CCatEntry}, Cdouble, Cstring, Ref{CCatEntry}),
+                   proper_motion_only, from_jd, Ref(native), to_jd, C_NULL, result)
+    check_status(:transform_cat, status)
+    propagated = result[]
+    # transform_cat projects the velocity using the input distance and Doppler
+    # factor. Re-express that velocity using the new epoch's catalog quantities.
+    old_factor = inv(1 - native.radialvelocity / light_speed)
+    radial_speed = propagated.radialvelocity * old_factor
+    new_factor = 1 + radial_speed / light_speed
+    pm_scale = known_distance ? (propagated.parallax / star.parallax) * old_factor / new_factor : 1.0
+    updated = CatEntry()
+    updated.starname = star.starname
+    updated.catalog = star.catalog
+    updated.starnumber = star.starnumber
+    updated.ra = propagated.ra
+    updated.dec = propagated.dec
+    updated.promora = propagated.promora * pm_scale
+    updated.promodec = propagated.promodec * pm_scale
+    updated.parallax = known_distance ? propagated.parallax : star.parallax
+    updated.radialvelocity = known_distance ? radial_speed / new_factor : star.radialvelocity
+    return updated
+end
+
+function star_position(operation, jd_tt, star, accuracy)
+    ra, dec = Ref{Cdouble}(), Ref{Cdouble}()
+    status = lock(provider_lock) do
+        ccall(native_symbol(operation), Cshort,
+                       (Cdouble, Ref{CCatEntry}, Cint, Ref{Cdouble}, Ref{Cdouble}),
+                       jd_tt, Ref(c_record(star)), Int32(accuracy), ra, dec)
+    end
+    check_status(operation, status)
+    return (ra=ra[], dec=dec[])
+end
+
+"""Return the apparent star position (RA in hours, Dec in degrees) for the TT Julian date."""
+app_star(jd_tt::Real, star::CatEntry, accuracy::NovasAccuracy) =
+    star_position(:app_star, jd_tt, star, accuracy)
+
+"""Return the GCRS star position, including aberration, for the TT Julian date."""
+virtual_star(jd_tt::Real, star::CatEntry, accuracy::NovasAccuracy) =
+    star_position(:virtual_star, jd_tt, star, accuracy)
+
+"""Return the topocentric star position. Supply TT minus UT1 in seconds."""
+function topo_star(jd_tt::Real, ut1_to_tt::Real, star::CatEntry,
+                   position::OnSurface, accuracy::NovasAccuracy)
+    ra, dec = Ref{Cdouble}(), Ref{Cdouble}()
+    status = lock(provider_lock) do
+        ccall(native_symbol(:topo_star), Cshort,
+                       (Cdouble, Cdouble, Ref{CCatEntry}, Ref{COnSurface}, Cint,
+                        Ref{Cdouble}, Ref{Cdouble}),
+                       jd_tt, ut1_to_tt, Ref(c_record(star)), Ref(c_record(position)),
+                       Int32(accuracy), ra, dec)
+    end
+    check_status(:topo_star, status)
+    return (ra=ra[], dec=dec[])
+end
+
+function surface_site(observer::Observer)
+    observer.where == 1 || throw(ArgumentError("topocentric positions require a surface observer"))
+    return observer.on_surf
+end
+
+topo_star(jd_tt::Real, ut1_to_tt::Real, star::CatEntry, observer::Observer,
+          accuracy::NovasAccuracy) =
+    topo_star(jd_tt, ut1_to_tt, star, surface_site(observer), accuracy)
+
+"""Return the topocentric planet position and distance in AU. Supply TT minus UT1 in seconds."""
+function topo_planet(jd_tt::Real, planet::Object, ut1_to_tt::Real,
+                     position::OnSurface, accuracy::NovasAccuracy)
+    ra, dec, distance = Ref{Cdouble}(), Ref{Cdouble}(), Ref{Cdouble}()
+    status = lock(provider_lock) do
+        ccall(native_symbol(:topo_planet), Cshort,
+                       (Cdouble, Ref{CObject}, Cdouble, Ref{COnSurface}, Cint,
+                        Ref{Cdouble}, Ref{Cdouble}, Ref{Cdouble}),
+                       jd_tt, Ref(c_record(planet)), ut1_to_tt, Ref(c_record(position)),
+                       Int32(accuracy), ra, dec, distance)
+    end
+    check_status(:topo_planet, status)
+    return (ra=ra[], dec=dec[], distance=distance[])
+end
+
+topo_planet(jd_tt::Real, planet::Object, ut1_to_tt::Real, observer::Observer,
+            accuracy::NovasAccuracy) =
+    topo_planet(jd_tt, planet, ut1_to_tt, surface_site(observer), accuracy)
+
+# Keep the original Julia calling convention for existing callers.
+topo_planet(jd_tt::Real, planet::Object, ::Object, ut1_to_tt::Real, observer::Observer,
+            accuracy::NovasAccuracy) =
+    topo_planet(jd_tt, planet, ut1_to_tt, observer, accuracy)
+
+"""Convert equatorial to horizontal coordinates. Polar motion is in arcseconds."""
+function equ2hor(jd_ut1::Real, ut1_to_tt::Real, accuracy::NovasAccuracy,
+                 x_pole::Real, y_pole::Real, location::OnSurface, ra::Real, dec::Real,
+                 ref_option::Integer)
+    zd, az = Ref{Cdouble}(), Ref{Cdouble}()
+    rar, decr = Ref{Cdouble}(), Ref{Cdouble}()
+    status = ccall(native_symbol(:equ2hor), Cint,
+                   (Cdouble, Cdouble, Cint, Cdouble, Cdouble, Ref{COnSurface},
+                    Cdouble, Cdouble, Cint, Ref{Cdouble}, Ref{Cdouble},
+                    Ref{Cdouble}, Ref{Cdouble}),
+                   jd_ut1, ut1_to_tt, Int32(accuracy), x_pole, y_pole, Ref(c_record(location)),
                    ra, dec, ref_option, zd, az, rar, decr)
-    
-    if result != 0
-        error("equ2hor failed with error code: $result")
-    end
-    
-    return (zenith_distance = zd[], azimuth = az[], 
-            ra_refracted = rar[], dec_refracted = decr[])
+    check_status(:equ2hor, status)
+    return (zenith_distance=zd[], azimuth=az[], ra_refracted=rar[], dec_refracted=decr[])
 end
 
-function julian_date(year::Int, month::Int, day::Int, hour::Float64)
-    return ccall((:julian_date, libsupernovas[]), Float64,
-                 (Int16, Int16, Int16, Float64),
-                 Int16(year), Int16(month), Int16(day), hour)
+"""Convert a calendar date to Julian date in the same time scale as the input."""
+function julian_date(year::Integer, month::Integer, day::Integer, hour::Real)
+    return ccall(native_symbol(:julian_date), Cdouble,
+                 (Cshort, Cshort, Cshort, Cdouble), year, month, day, hour)
 end
 
-function cal_date(tjd::Float64)
-    year = Ref{Int16}()
-    month = Ref{Int16}()
-    day = Ref{Int16}()
-    hour = Ref{Float64}()
-    
-    ccall((:cal_date, libsupernovas[]), Cvoid,
-          (Float64, Ref{Int16}, Ref{Int16}, Ref{Int16}, Ref{Float64}),
-          tjd, year, month, day, hour)
-    
-    return (year = Int(year[]), month = Int(month[]), day = Int(day[]), hour = hour[])
+function cal_date(tjd::Real)
+    isfinite(tjd) || throw(ArgumentError("Julian date must be finite"))
+    year, month, day = Ref{Cshort}(), Ref{Cshort}(), Ref{Cshort}()
+    hour = Ref{Cdouble}()
+    status = ccall(native_symbol(:cal_date), Cint,
+                   (Cdouble, Ref{Cshort}, Ref{Cshort}, Ref{Cshort}, Ref{Cdouble}),
+                   tjd, year, month, day, hour)
+    check_status(:cal_date, status)
+    return (year=Int(year[]), month=Int(month[]), day=Int(day[]), hour=hour[])
 end
 
-# Add a simpler function that doesn't require ephemeris - just proper motion
-function virtual_star(jd_tt::Float64, star::CatEntry, accuracy::NovasAccuracy)
-    """
-    Calculate virtual place of star - includes proper motion and parallax
-    but not aberration (which requires Earth position from ephemeris).
-    This function works without an ephemeris provider.
-    """
-    ra = Ref{Float64}()
-    dec = Ref{Float64}()
-    
-    result = ccall((:virtual_star, libsupernovas[]), Int32,
-                   (Float64, Ref{CatEntry}, Int32, Ref{Float64}, Ref{Float64}),
-                   jd_tt, Ref(star), Int32(accuracy), ra, dec)
-    
-    if result != 0
-        error("virtual_star failed: $(novas_error_string(result))")
-    end
-    
-    return (ra = ra[], dec = dec[])
-end
+include("ephemeris.jl")
+include("frames.jl")
 
-# Export the new function
 export virtual_star
 export NovasAccuracy, NOVAS_REDUCED_ACCURACY, NOVAS_FULL_ACCURACY
 export NovasEquator, NOVAS_MEAN_EQUATOR, NOVAS_TRUE_EQUATOR, NOVAS_GCRS_EQUATOR
@@ -381,7 +463,10 @@ export NovasObjectType, NOVAS_PLANET, NOVAS_EPHEM_OBJECT, NOVAS_CATALOG_OBJECT
 
 export CatEntry, OnSurface, Observer, Object, SkyPos
 export make_cat_entry, make_cat_object, make_planet, make_observer_on_surface
+export propagate_catalog, make_observer_at_geocenter, make_observer_at_site, make_observer_in_space
+export make_airborne_observer, make_solar_system_observer
 export app_star, topo_star, topo_planet, equ2hor, julian_date, cal_date
-export NOVAS_JD_J2000, NOVAS_AU
+export NOVAS_JD_J2000, NOVAS_AU, NovasError
+export NOVAS_TIRS, NOVAS_ITRS, NOVAS_PLUTO_BARYCENTER
 
 end # module

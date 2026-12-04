@@ -30,6 +30,30 @@ jobs:
           - x64
     steps:
       - uses: actions/checkout@v4
+      - name: Check out SuperNOVAS 1.5.0
+        uses: actions/checkout@v4
+        with:
+          repository: Smithsonian/SuperNOVAS
+          ref: 43959361b568e3de3faba5c11762b5251f15939a
+          path: .ci-supernovas
+      - name: Build native SuperNOVAS
+        shell: bash
+        run: |
+          platform_args=()
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            platform_args+=(-DCMAKE_OSX_ARCHITECTURES=x86_64)
+          fi
+          cmake -S .ci-supernovas -B "$RUNNER_TEMP/supernovas-build" \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF \
+            -DCMAKE_INSTALL_LIBDIR=lib "${platform_args[@]}"
+          cmake --build "$RUNNER_TEMP/supernovas-build" --config Release --parallel
+          cmake --install "$RUNNER_TEMP/supernovas-build" --config Release --prefix "$RUNNER_TEMP/supernovas"
+          case "$RUNNER_OS" in
+            Linux) library=lib/libsupernovas.so ;;
+            macOS) library=lib/libsupernovas.dylib ;;
+            Windows) library=bin/supernovas.dll ;;
+          esac
+          echo "SUPERNOVAS_LIBRARY=$RUNNER_TEMP/supernovas/$library" >> "$GITHUB_ENV"
       - uses: julia-actions/setup-julia@v2
         with:
           version: ${{ matrix.version }}
@@ -43,6 +67,38 @@ jobs:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: false
+
+  calceph:
+    name: CALCEPH integration
+    runs-on: ubuntu-latest
+    container: debian:13
+    steps:
+      - name: Install native build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl git libcalceph-dev
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Smithsonian/SuperNOVAS
+          ref: 43959361b568e3de3faba5c11762b5251f15939a
+          path: .ci-supernovas
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - name: Build SuperNOVAS with its CALCEPH plugin
+        run: |
+          cmake -S .ci-supernovas -B "$RUNNER_TEMP/supernovas-build" \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=OFF \
+            -DENABLE_CALCEPH=ON -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build "$RUNNER_TEMP/supernovas-build" --parallel
+          cmake --install "$RUNNER_TEMP/supernovas-build" --prefix "$RUNNER_TEMP/supernovas"
+      - name: Test CALCEPH with the upstream DE440 fixture
+        run: |
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/supernovas/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export SUPERNOVAS_LIBRARY="$RUNNER_TEMP/supernovas/lib/libsupernovas.so"
+          export SUPERNOVAS_TEST_EPHEMERIS="$GITHUB_WORKSPACE/.ci-supernovas/test/ephem/de440s-j2000.bsp"
+          julia --project=. --startup-file=no test/runtests.jl
 
   docs:
     if: false
